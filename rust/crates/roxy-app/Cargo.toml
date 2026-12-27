@@ -1,0 +1,29 @@
+[package]
+name = "roxy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "RoxyRoom"
+path = "src/main.rs"
+
+[dependencies]
+roxy-core = { path = "../roxy-core" }
+roxy-capture = { path = "../roxy-capture" }
+roxy-transport = { path = "../roxy-transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.30"
+wry = "0.47"
+global-hotkey = "0.6"
+tray-icon = "0.19"
+open = "5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+sysinfo = "0.32"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

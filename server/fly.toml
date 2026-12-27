@@ -1,0 +1,24 @@
+# Deploy rápido no Fly.io na região de São Paulo (gru) para menor latência no Brasil.
+# Ajuste `app` para um nome único antes de rodar `fly deploy`.
+app = "roxy-room-token-server"
+primary_region = "gru"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "3001"
+  SERVER_REGION = "gru"
+  TOKEN_TTL = "2h"
+
+[http_service]
+  internal_port = 3001
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 256

@@ -1,0 +1,19 @@
+[package]
+name = "roxy-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "RoxyRoomNative"
+path = "src/main.rs"
+
+[dependencies]
+roxy-core = { path = "../roxy-core" }
+roxy-capture = { path = "../roxy-capture" }
+roxy-codec = { path = "../roxy-codec" }
+roxy-transport = { path = "../roxy-transport" }
+roxy-render = { path = "../roxy-render" }
+eframe = { version = "0.29", default-features = true, features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+sysinfo = "0.32"

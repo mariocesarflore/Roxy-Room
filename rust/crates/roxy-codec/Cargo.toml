@@ -1,0 +1,9 @@
+[package]
+name = "roxy-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roxy-core = { path = "../roxy-core" }
+thiserror = "1"

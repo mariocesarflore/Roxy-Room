@@ -1,0 +1,14 @@
+# Cloudflare Worker — URL fixa HTTPS gratuita, sem dormir, borda no Brasil (São Paulo).
+# Deploy em 1 minuto:
+#   npx wrangler login
+#   npx wrangler secret put LIVEKIT_URL
+#   npx wrangler secret put LIVEKIT_API_KEY
+#   npx wrangler secret put LIVEKIT_API_SECRET
+#   npx wrangler deploy
+name = "roxy-room-tokens"
+main = "cloudflare-worker.js"
+compatibility_date = "2024-12-01"
+
+[vars]
+TOKEN_TTL_SECONDS = "7200"
+ALLOWED_ORIGINS = "https://app.roxyroom,https://roxyroom.localhost,roxyroom://localhost,https://mariocesarflore.github.io,https://discord.com,https://ptb.discord.com,https://canary.discord.com"

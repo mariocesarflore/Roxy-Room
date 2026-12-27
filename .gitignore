@@ -12,6 +12,12 @@ src/payload_data.h
 # Temporary scripts
 ENVIAR_PARA_GITHUB.bat
 
+# Environment & secrets (NEVER commit LiveKit credentials)
+.env
+.env.local
+server/.env
+server/node_modules/
+
 # IDE
 .vs/
 .vscode/
@@ -20,3 +26,8 @@ ENVIAR_PARA_GITHUB.bat
 # Vendor libraries exception
 !packages/webview2/lib/*.lib
 !packages/webview2/lib/*.dll
+
+# Rust build artifacts
+rust/target/
+bin-rust/
+

@@ -16,43 +16,13 @@ const leaveHeaderBtn = document.getElementById('leaveHeaderBtn');
 const unmuteOverlay = document.getElementById('unmuteOverlay');
 const viewportArea = document.getElementById('viewportArea');
 
-// ─── Configuration ───────────────────────────────────────────────────────────
-const PEER_HOST = '0.peerjs.com';
-const PEER_PORT = 443;
-const PEER_PATH = '/';
-const PEER_SECURE = true;
-const ROOM_PREFIX = 'roxy-v2-';
-
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:global.stun.twilio.com:3478' },
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  }
-];
-
-// ─── State ────────────────────────────────────────────────────────────────────
-let peer = null;
+// ─── State (LiveKit Cloud SFU) ────────────────────────────────────────────────
+let lkRoom = null;
 let currentRoom = '';
-let myPeerId = null;
-let currentCall = null;
-let currentDataConn = null;
-let reconnectTimer = null;
-let requestStreamInterval = null;
+let myIdentity = null;
+let activeStreamerIdentity = null;
+let activeVideoTrack = null;
+let activeAudioTrack = null;
 
 // ─── Safe Storage Helpers (Handles Discord iframe sandbox security restrictions) ─
 function safeGetStorage(key) {
@@ -84,8 +54,63 @@ function getInitialRoom() {
   return sanitizeRoom(safeGetStorage('roxy-player-last-room') || safeGetStorage('mdp-player-last-room') || '');
 }
 
-// ─── Connect to Room ──────────────────────────────────────────────────────────
-function connectToRoom(room) {
+function attachMediaToPlayer() {
+  const tracks = [];
+  if (activeVideoTrack?.mediaStreamTrack) tracks.push(activeVideoTrack.mediaStreamTrack);
+  if (activeAudioTrack?.mediaStreamTrack) tracks.push(activeAudioTrack.mediaStreamTrack);
+
+  if (!tracks.length) {
+    if (videoEl) videoEl.srcObject = null;
+    if (unmuteOverlay) unmuteOverlay.style.display = 'none';
+    if (statusBadge && currentRoom) {
+      statusBadge.textContent = '🟢 Conectado (Aguardando Vídeo)';
+      statusBadge.className = 'status-badge connected';
+    }
+    return;
+  }
+
+  const remoteStream = new MediaStream(tracks);
+  if (!videoEl) return;
+
+  videoEl.srcObject = remoteStream;
+  if ('playoutDelayHint' in videoEl) videoEl.playoutDelayHint = 0;
+  videoEl.setAttribute('playsinline', '');
+  videoEl.setAttribute('webkit-playsinline', '');
+  videoEl.volume = parseFloat(volumeSlider ? volumeSlider.value : 1) || 1;
+
+  // Inicia mutado para garantir autoplay em qualquer navegador/iframe
+  videoEl.muted = true;
+  videoEl.play().then(() => {
+    if (statusBadge) {
+      statusBadge.textContent = '🟢 Transmitindo Ao Vivo';
+      statusBadge.className = 'status-badge connected';
+    }
+    videoEl.muted = false;
+    const unmuteTest = videoEl.play();
+    if (unmuteTest !== undefined) {
+      unmuteTest.then(() => {
+        if (audioToggleBtn) {
+          audioToggleBtn.textContent = '🔊 Áudio Ativo';
+          audioToggleBtn.classList.add('active');
+        }
+        if (unmuteOverlay) unmuteOverlay.style.display = 'none';
+      }).catch(() => {
+        videoEl.muted = true;
+        videoEl.play().catch(() => {});
+        if (audioToggleBtn) {
+          audioToggleBtn.textContent = '🔇 Clicar p/ Áudio';
+          audioToggleBtn.classList.remove('active');
+        }
+        if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
+      });
+    }
+  }).catch((err) => {
+    console.error('[LiveKit] Erro ao reproduzir vídeo:', err);
+  });
+}
+
+// ─── Connect to Room (LiveKit Cloud SFU - Viewer Only) ───────────────────────
+async function connectToRoom(room) {
   const clean = sanitizeRoom(room);
   if (!clean) {
     showHub();
@@ -107,163 +132,60 @@ function connectToRoom(room) {
   }
   if (hubOverlay) hubOverlay.style.display = 'none';
 
-  cleanupConnection();
-
-  const opts = {
-    host: PEER_HOST, port: PEER_PORT, path: PEER_PATH, secure: PEER_SECURE,
-    config: { iceServers: ICE_SERVERS }
-  };
+  await cleanupConnection();
 
   try {
-    peer = new Peer(opts);
-  } catch (e) {
-    console.error('Peer creation error:', e);
-    if (statusBadge) statusBadge.textContent = 'Erro ao inicializar';
-    return;
-  }
+    const lkSDK = await window.RoxyLiveKit.ensureSDK();
+    myIdentity = window.RoxyLiveKit.generateIdentity('viewer');
 
-  peer.on('open', (id) => {
-    myPeerId = id;
-    const hostPeerId = ROOM_PREFIX + clean;
-    if (statusBadge) statusBadge.textContent = 'Conectando ao Streamer...';
+    const tokenData = await window.RoxyLiveKit.fetchToken({
+      room: clean,
+      identity: myIdentity,
+      name: 'Espectador Web',
+      role: 'viewer',
+      metadata: { client: 'web-player', role: 'viewer' },
+    });
 
-    // Connect to Host
-    try {
-      const conn = peer.connect(hostPeerId, { metadata: { name: 'Discord Activity' } });
-      currentDataConn = conn;
+    const lk = new lkSDK.Room(window.RoxyLiveKit.createRoomOptions());
+    lkRoom = lk;
+    const RoomEvent = lkSDK.RoomEvent;
 
-      const handleDataOpen = () => {
-        if (statusBadge && (!videoEl || !videoEl.srcObject)) {
-          statusBadge.textContent = '🟢 Conectado (Aguardando Vídeo)';
-          statusBadge.className = 'status-badge connected';
+    lk.on(RoomEvent.TrackSubscribed, (track, _publication, participant) => {
+      try {
+        if (track.receiver) window.RoxyLiveKit.applyLowLatencyReceiver(track.receiver);
+        window.RoxyLiveKit.applyLowLatencyToRoom(lk);
+      } catch (e) {}
+
+      if (track.kind === 'video') {
+        activeStreamerIdentity = participant.identity;
+        activeVideoTrack = track;
+        attachMediaToPlayer();
+      } else if (track.kind === 'audio') {
+        if (!activeStreamerIdentity || activeStreamerIdentity === participant.identity) {
+          activeStreamerIdentity = participant.identity;
+          activeAudioTrack = track;
+          attachMediaToPlayer();
         }
-        try {
-          conn.send({ type: 'join', name: 'Discord Activity', peerId: myPeerId });
-          conn.send({ type: 'requestStream', peerId: myPeerId });
-        } catch (e) {}
-
-        // Periodically ping for stream if video hasn't loaded yet
-        if (requestStreamInterval) clearInterval(requestStreamInterval);
-        requestStreamInterval = setInterval(() => {
-          if (videoEl && videoEl.srcObject) {
-            clearInterval(requestStreamInterval);
-            requestStreamInterval = null;
-          } else if (conn && conn.open) {
-            try { conn.send({ type: 'requestStream', peerId: myPeerId }); } catch (e) {}
-          }
-        }, 2500);
-      };
-
-      if (conn.open) {
-        handleDataOpen();
-      } else {
-        conn.on('open', handleDataOpen);
-      }
-
-      conn.on('data', (data) => {
-        if (!data) return;
-        if (data.type === 'streamStopped') {
-          if (statusBadge) {
-            statusBadge.textContent = 'Transmissão Pausada';
-            statusBadge.className = 'status-badge';
-          }
-          if (videoEl) videoEl.srcObject = null;
-        } else if (data.type === 'streamStarted') {
-          try { conn.send({ type: 'requestStream', peerId: myPeerId }); } catch (e) {}
-        }
-      });
-
-      conn.on('close', () => {
-        if (statusBadge && (!videoEl || !videoEl.srcObject)) {
-          statusBadge.textContent = 'Aguardando Início no App...';
-          statusBadge.className = 'status-badge';
-        }
-      });
-
-      conn.on('error', (err) => {
-        console.warn('Data connection error:', err);
-      });
-    } catch (e) {
-      console.error('Peer connect error:', e);
-    }
-  });
-
-  peer.on('call', (call) => {
-    if (currentCall && currentCall !== call) {
-      try { currentCall.close(); } catch (e) {}
-    }
-    currentCall = call;
-
-    call.answer(); // Answer to receive video/audio stream
-    
-    // Zero-latency presentation: bypass Chromium default 100-200ms jitter buffer
-    try {
-      if (call.peerConnection) {
-        call.peerConnection.getReceivers().forEach(r => {
-          if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
-          if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
-        });
-        call.peerConnection.addEventListener('track', (e) => {
-          if (e.receiver) {
-            if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
-            if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
-          }
-        });
-      }
-    } catch(e) {}
-
-    call.on('stream', (remoteStream) => {
-      console.log('[WebRTC] Stream recebido!', remoteStream);
-      if (requestStreamInterval) {
-        clearInterval(requestStreamInterval);
-        requestStreamInterval = null;
-      }
-
-      if (videoEl) {
-        if (videoEl.srcObject !== remoteStream) {
-          videoEl.srcObject = remoteStream;
-        }
-        if ('playoutDelayHint' in videoEl) videoEl.playoutDelayHint = 0;
-        videoEl.setAttribute('playsinline', '');
-        videoEl.setAttribute('webkit-playsinline', '');
-        videoEl.volume = parseFloat(volumeSlider ? volumeSlider.value : 1) || 1;
-        
-        // Start muted so play() is guaranteed to NEVER fail on any browser or sandbox
-        videoEl.muted = true;
-        videoEl.play().then(() => {
-          if (statusBadge) {
-            statusBadge.textContent = '🟢 Transmitindo Ao Vivo';
-            statusBadge.className = 'status-badge connected';
-          }
-          // Try unmuting immediately; if allowed by browser gesture, sound turns on seamlessly
-          videoEl.muted = false;
-          const unmuteTest = videoEl.play();
-          if (unmuteTest !== undefined) {
-            unmuteTest.then(() => {
-              if (audioToggleBtn) {
-                audioToggleBtn.textContent = '🔊 Áudio Ativo';
-                audioToggleBtn.classList.add('active');
-              }
-              if (unmuteOverlay) unmuteOverlay.style.display = 'none';
-            }).catch(() => {
-              videoEl.muted = true;
-              videoEl.play().catch(() => {});
-              if (audioToggleBtn) {
-                audioToggleBtn.textContent = '🔇 Clicar p/ Áudio';
-                audioToggleBtn.classList.remove('active');
-              }
-              if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
-            });
-          }
-        }).catch((err) => {
-          console.error('[WebRTC] Erro ao reproduzir video:', err);
-        });
       }
     });
 
-    call.on('close', () => {
-      if (currentCall === call) {
-        currentCall = null;
+    lk.on(RoomEvent.TrackUnsubscribed, (track, _publication, participant) => {
+      if (participant.identity !== activeStreamerIdentity) return;
+      if (track.kind === 'video') {
+        activeVideoTrack = null;
+        if (!activeAudioTrack) activeStreamerIdentity = null;
+        attachMediaToPlayer();
+      } else if (track.kind === 'audio') {
+        activeAudioTrack = null;
+        attachMediaToPlayer();
+      }
+    });
+
+    lk.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      if (participant.identity === activeStreamerIdentity) {
+        activeStreamerIdentity = null;
+        activeVideoTrack = null;
+        activeAudioTrack = null;
         if (videoEl) videoEl.srcObject = null;
         if (unmuteOverlay) unmuteOverlay.style.display = 'none';
         if (statusBadge) {
@@ -273,94 +195,58 @@ function connectToRoom(room) {
       }
     });
 
-    call.on('error', (err) => {
-      console.warn('Media call error:', err);
-    });
-  });
-
-  peer.on('disconnected', () => {
-    if (currentRoom) {
+    lk.on(RoomEvent.Reconnecting, () => {
       if (statusBadge) {
         statusBadge.textContent = 'Reconectando...';
         statusBadge.className = 'status-badge';
       }
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          if (peer && !peer.destroyed) {
-            peer.reconnect();
-          }
-        }, 2000);
-      }
-    }
-  });
+    });
 
-  peer.on('error', (err) => {
-    console.warn('PeerJS error:', err);
-    if (err.type === 'peer-unavailable') {
-      if (statusBadge && (!videoEl || !videoEl.srcObject)) {
-        statusBadge.textContent = 'Aguardando Início no App...';
+    lk.on(RoomEvent.Reconnected, () => {
+      window.RoxyLiveKit.applyLowLatencyToRoom(lk);
+      if (statusBadge) {
+        statusBadge.textContent = activeVideoTrack ? '🟢 Transmitindo Ao Vivo' : '🟢 Conectado (Aguardando Vídeo)';
+        statusBadge.className = 'status-badge connected';
       }
-      if (!reconnectTimer && currentRoom) {
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          if (peer && !peer.destroyed && currentRoom) {
-            const hostPeerId = ROOM_PREFIX + currentRoom;
-            try {
-              const conn = peer.connect(hostPeerId, { metadata: { name: 'Discord Activity' } });
-              currentDataConn = conn;
-              conn.on('open', () => {
-                if (statusBadge && (!videoEl || !videoEl.srcObject)) {
-                  statusBadge.textContent = '🟢 Conectado (Aguardando Vídeo)';
-                  statusBadge.className = 'status-badge connected';
-                }
-                try {
-                  conn.send({ type: 'join', name: 'Discord Activity', peerId: myPeerId });
-                  conn.send({ type: 'requestStream', peerId: myPeerId });
-                } catch (e) {}
-              });
-              conn.on('data', (data) => {
-                if (data && data.type === 'streamStopped') {
-                  if (statusBadge) {
-                    statusBadge.textContent = 'Transmissão Pausada';
-                    statusBadge.className = 'status-badge';
-                  }
-                  if (videoEl) videoEl.srcObject = null;
-                }
-              });
-            } catch (e) {}
-          }
-        }, 3000);
-      }
-    }
-  });
-}
+    });
 
-function cleanupConnection() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  if (requestStreamInterval) {
-    clearInterval(requestStreamInterval);
-    requestStreamInterval = null;
-  }
-  if (currentCall) {
-    try { currentCall.close(); } catch (e) {}
-    currentCall = null;
-  }
-  if (currentDataConn) {
-    try { currentDataConn.close(); } catch (e) {}
-    currentDataConn = null;
-  }
-  if (peer) {
-    try { peer.destroy(); } catch (e) {}
-    peer = null;
+    lk.on(RoomEvent.Disconnected, () => {
+      if (lkRoom !== lk) return;
+      if (statusBadge) {
+        statusBadge.textContent = 'Desconectado';
+        statusBadge.className = 'status-badge';
+      }
+    });
+
+    await lk.connect(tokenData.url, tokenData.token, { autoSubscribe: true });
+    window.RoxyLiveKit.applyLowLatencyToRoom(lk);
+
+    if (statusBadge && !activeVideoTrack) {
+      statusBadge.textContent = '🟢 Conectado (Aguardando Vídeo)';
+      statusBadge.className = 'status-badge connected';
+    }
+  } catch (err) {
+    console.error('[LiveKit] Erro ao conectar na sala:', err);
+    if (statusBadge) {
+      statusBadge.textContent = 'Erro ao conectar';
+      statusBadge.className = 'status-badge';
+    }
   }
 }
 
-function showHub() {
-  cleanupConnection();
+async function cleanupConnection() {
+  activeStreamerIdentity = null;
+  activeVideoTrack = null;
+  activeAudioTrack = null;
+  if (lkRoom) {
+    const oldRoom = lkRoom;
+    lkRoom = null;
+    try { await oldRoom.disconnect(); } catch (e) {}
+  }
+}
+
+async function showHub() {
+  await cleanupConnection();
   currentRoom = '';
   safeRemoveStorage('roxy-player-last-room');
   safeRemoveStorage('mdp-player-last-room');
@@ -473,7 +359,7 @@ if (fullscreenBtn) {
 }
 
 // Wheel zoom
-let scale = 1, offsetX = 0, offsetY = 0, isDragging = false, startX = 0, startY = 0;
+let scale = 1, offsetX = 0, offsetY = 0;
 if (videoEl) {
   videoEl.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -483,6 +369,13 @@ if (videoEl) {
   }, { passive: false });
 }
 
+window.addEventListener('beforeunload', () => {
+  if (lkRoom) {
+    try { lkRoom.disconnect(); } catch (e) {}
+    lkRoom = null;
+  }
+});
+
 // ─── Initialize ───────────────────────────────────────────────────────────────
 const initial = getInitialRoom();
 if (initial) {
@@ -490,4 +383,3 @@ if (initial) {
 } else {
   showHub();
 }
-

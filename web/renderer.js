@@ -1,39 +1,17 @@
 'use strict';
 
-// ─── Constants & Config ───────────────────────────────────────────────────────
-const PEER_HOST = '0.peerjs.com';
-const PEER_PORT = 443;
-const PEER_PATH = '/';
-const PEER_SECURE = true;
-const ROOM_PREFIX = 'roxy-v2-';
-
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
-  { urls: 'stun:global.stun.twilio.com:3478' },
-  { urls: 'stun:stun.services.mozilla.com' },
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  }
-];
+// ─── Constants & Config (LiveKit Cloud SFU) ───────────────────────────────────
+// Credenciais privadas do LiveKit ficam EXCLUSIVAMENTE no backend (`server/`).
+// A URL pública do backend de tokens é configurada em `web/livekit-config.js`.
+const ROOM_PREFIX = ''; // Mantido vazio; salas usam diretamente o código sanitizado (ex.: SALA-6863)
 
 // ─── State ────────────────────────────────────────────────────────────────────
-let peer = null;
+let lkSDK = null;
+let lkRoom = null;
+let lkConnected = false;
+let lkReconnecting = false;
+let lkVideoPub = null;
+let lkAudioPub = null;
 let myPeerId = null;
 let currentRoomId = '';
 let isHost = false;
@@ -42,7 +20,7 @@ let myStream = null;
 let isStreaming = false;
 let autoOpenStreams = true;
 let modoDevAtivo = false;
-let activeConnections = {};   // peerId -> { dataConn, outgoingCall, incomingCall, streamCard, name }
+let activeConnections = {};   // identity -> { name, avatarUrl, status, isHost, isStreamingRemote, watchingPaused, remoteStream, videoPub, audioPub, streamCard, profile }
 let contextTargetPeerId = null;
 let shortcutKey = 'Alt+G';
 let settings = {};
@@ -256,7 +234,161 @@ function storeRemotePeerProfile(peerId, payload) {
   };
 }
 
-function joinOrCreateRoom(targetRoomId, autoStartStream = false) {
+function buildLocalParticipantMetadata(localId) {
+  const safeProf = sanitizeRemoteProfile(localId) || {};
+  return {
+    client: 'roxy-app',
+    name: localId.name,
+    avatarUrl: localId.avatarUrl || '',
+    status: sanitizePeerStatus(localId.status),
+    isHost: !!isHost,
+    isStreaming: !!isStreaming,
+    username: safeProf.username || '',
+    discriminator: safeProf.discriminator || '',
+    customStatus: safeProf.customStatus || '',
+    bannerUrl: safeProf.bannerUrl || '',
+    bannerColor: safeProf.bannerColor || '',
+    discordId: safeProf.id || '',
+    voice: safeProf.voice || null,
+    spotify: safeProf.spotify || null,
+    streamStartedAt: safeProf.streamStartedAt || 0,
+  };
+}
+
+function isRemotePeerHost(peerId) {
+  return !!activeConnections[peerId]?.isHost;
+}
+
+function syncParticipantEntry(participant) {
+  if (!participant || !participant.identity || participant.identity === myPeerId) return null;
+  const pid = participant.identity;
+  const meta = window.RoxyLiveKit.parseParticipantMetadata(participant.metadata);
+  if (!activeConnections[pid]) activeConnections[pid] = {};
+  const conn = activeConnections[pid];
+
+  conn.name = participant.name || meta.name || conn.name || 'Amigo';
+  conn.status = sanitizePeerStatus(meta.status || conn.status);
+  conn.isHost = !!meta.isHost || meta.role === 'host' || !!conn.isHost;
+  const safeAvatar = sanitizeDiscordAvatar(meta.avatarUrl);
+  if (safeAvatar) conn.avatarUrl = safeAvatar;
+  if (meta && Object.keys(meta).length > 0) {
+    storeRemotePeerProfile(pid, {
+      id: meta.discordId || meta.id || '',
+      username: meta.username || '',
+      discriminator: meta.discriminator || '',
+      bannerUrl: meta.bannerUrl || '',
+      bannerColor: meta.bannerColor || '',
+      customStatus: meta.customStatus || '',
+      voice: meta.voice !== undefined ? meta.voice : undefined,
+      spotify: meta.spotify !== undefined ? meta.spotify : undefined,
+      streamStartedAt: meta.streamStartedAt || 0,
+    });
+  }
+  updateOrAddUser(pid, conn.name, conn.isHost, conn.avatarUrl, conn.status);
+  return conn;
+}
+
+function rebuildParticipantMediaStream(pid) {
+  const conn = activeConnections[pid];
+  if (!conn) return null;
+  const tracks = [];
+  if (conn.videoPub?.track?.mediaStreamTrack) {
+    tracks.push(conn.videoPub.track.mediaStreamTrack);
+  }
+  if (conn.audioPub?.track?.mediaStreamTrack) {
+    tracks.push(conn.audioPub.track.mediaStreamTrack);
+  }
+  if (!tracks.length) {
+    conn.remoteStream = null;
+    return null;
+  }
+  conn.remoteStream = new MediaStream(tracks);
+  return conn.remoteStream;
+}
+
+function handleRemoteTrackSubscribed(track, publication, participant) {
+  const pid = participant.identity;
+  if (pid === myPeerId) return;
+
+  const conn = syncParticipantEntry(participant) || (activeConnections[pid] = {});
+  const isVideo = track.kind === 'video';
+  const isAudio = track.kind === 'audio';
+
+  if (isVideo) {
+    conn.videoPub = publication;
+    conn.isStreamingRemote = true;
+    conn.watchingPaused = false;
+  } else if (isAudio) {
+    conn.audioPub = publication;
+  }
+
+  // Ultra-low latency: remove jitter buffer artificial no receptor WebRTC do LiveKit
+  try {
+    if (track.receiver) window.RoxyLiveKit.applyLowLatencyReceiver(track.receiver);
+    window.RoxyLiveKit.applyLowLatencyToRoom(lkRoom);
+  } catch (e) {}
+
+  const stream = rebuildParticipantMediaStream(pid);
+  if (stream && (isVideo || conn.videoPub?.track)) {
+    const name = conn.name || participant.name || 'Amigo';
+    if (!conn.watchingPaused) {
+      showRemoteStreamCard(pid, name, stream);
+      if (isVideo) showToast(`📺 Recebendo tela de ${name}!`, 'success');
+    }
+    updateOrAddUser(pid, name, conn.isHost, conn.avatarUrl, conn.status);
+    renderAvailableStreams();
+  }
+}
+
+function handleRemoteTrackUnsubscribed(track, publication, participant) {
+  const pid = participant.identity;
+  const conn = activeConnections[pid];
+  if (!conn) return;
+
+  if (track.kind === 'video') {
+    if (conn.videoPub === publication) conn.videoPub = null;
+    const hadOpenCard = !!(conn.streamCard || document.getElementById('stream-' + pid));
+    if (conn.streamCard) {
+      if (conn.streamCard._cleanup) conn.streamCard._cleanup();
+      conn.streamCard.remove();
+      delete conn.streamCard;
+    }
+    const orphanCard = document.getElementById('stream-' + pid);
+    if (orphanCard) {
+      if (orphanCard._cleanup) orphanCard._cleanup();
+      orphanCard.remove();
+    }
+    conn.remoteStream = null;
+    if (hadOpenCard && !conn.watchingPaused) playScreenSound('close');
+    updatePlaceholder();
+  } else if (track.kind === 'audio') {
+    if (conn.audioPub === publication) conn.audioPub = null;
+    const stream = rebuildParticipantMediaStream(pid);
+    const card = document.getElementById('stream-' + pid);
+    const video = card?.querySelector('video');
+    if (video && stream) {
+      video.srcObject = stream;
+    }
+  }
+  updateOrAddUser(pid, conn.name || 'Amigo', conn.isHost, conn.avatarUrl, conn.status);
+  renderAvailableStreams();
+}
+
+async function disconnectCurrentRoom() {
+  if (lkRoom) {
+    const oldRoom = lkRoom;
+    lkRoom = null;
+    lkConnected = false;
+    lkReconnecting = false;
+    lkVideoPub = null;
+    lkAudioPub = null;
+    try {
+      await oldRoom.disconnect();
+    } catch (e) {}
+  }
+}
+
+async function joinOrCreateRoom(targetRoomId, autoStartStream = false) {
   const room = getCleanRoom(targetRoomId || document.getElementById('roomId').value);
   const localId = getLocalIdentity();
   myName = localId.name;
@@ -270,431 +402,212 @@ function joinOrCreateRoom(targetRoomId, autoStartStream = false) {
   document.getElementById('roomId').value = room;
   saveSettings();
 
-  // Close existing peer if switching rooms
-  if (peer && !peer.destroyed) {
-    try { peer.destroy(); } catch(e) {}
-    peer = null;
-  }
+  await disconnectCurrentRoom();
 
   activeConnections = {};
   clearUserList();
   document.querySelectorAll('.stream-card').forEach(c => { if (c._cleanup) c._cleanup(); c.remove(); });
   updatePlaceholder();
 
-  const hostPeerId = ROOM_PREFIX + room;
-  updateStatus('Conectando...', false);
+  updateStatus(`Conectando à sala ${room}...`, false);
 
-  // Attempt to claim host peer ID
-  const hostOpts = {
-    host: PEER_HOST, port: PEER_PORT, path: PEER_PATH, secure: PEER_SECURE,
-    config: { iceServers: ICE_SERVERS }
-  };
+  try {
+    lkSDK = await window.RoxyLiveKit.ensureSDK();
+    const identity = myPeerId || window.RoxyLiveKit.generateIdentity('roxy');
+    myPeerId = identity;
+    isHost = false;
 
-  peer = new Peer(hostPeerId, hostOpts);
+    const meta = buildLocalParticipantMetadata(localId);
+    const tokenData = await window.RoxyLiveKit.fetchToken({
+      room,
+      identity,
+      name: myName,
+      role: 'publisher',
+      metadata: meta,
+    });
 
-  peer.on('open', (id) => {
-    myPeerId = id;
-    isHost = true;
-    const localId = getLocalIdentity();
-    myName = localId.name;
-    updateStatus(`👑 Host da Sala: ${room}`, true);
-    addUserToList(myPeerId, myName + ' (Você)', true, localId.avatarUrl);
-    showToast(`🏠 Conectado como Host da sala ${room}!`, 'success');
+    const lk = new lkSDK.Room(window.RoxyLiveKit.createRoomOptions());
+    lkRoom = lk;
+    const RoomEvent = lkSDK.RoomEvent;
+
+    lk.on(RoomEvent.ParticipantConnected, (participant) => {
+      const conn = syncParticipantEntry(participant);
+      if (conn) {
+        showToast(`👋 ${conn.name} entrou na sala!`);
+        renderAvailableStreams();
+      }
+    });
+
+    lk.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      removePeer(participant.identity);
+    });
+
+    lk.on(RoomEvent.ParticipantMetadataChanged, (_prevMeta, participant) => {
+      if (participant.identity === myPeerId) return;
+      syncParticipantEntry(participant);
+      renderAvailableStreams();
+    });
+
+    lk.on(RoomEvent.TrackPublished, (publication, participant) => {
+      if (participant.identity === myPeerId) return;
+      const conn = syncParticipantEntry(participant) || (activeConnections[participant.identity] = {});
+      if (publication.kind === 'video') {
+        conn.videoPub = publication;
+        conn.isStreamingRemote = true;
+        conn.watchingPaused = !autoOpenStreams;
+        try {
+          publication.setSubscribed(autoOpenStreams);
+        } catch (e) {}
+        showToast(`📹 ${conn.name || participant.name || 'Amigo'} começou a transmitir!`, 'success');
+      } else if (publication.kind === 'audio') {
+        conn.audioPub = publication;
+        try {
+          publication.setSubscribed(autoOpenStreams);
+        } catch (e) {}
+      }
+      updateOrAddUser(participant.identity, conn.name || 'Amigo', conn.isHost, conn.avatarUrl, conn.status);
+      renderAvailableStreams();
+    });
+
+    lk.on(RoomEvent.TrackUnpublished, (publication, participant) => {
+      if (participant.identity === myPeerId) return;
+      const conn = activeConnections[participant.identity];
+      if (!conn) return;
+      if (publication.kind === 'video') {
+        conn.isStreamingRemote = false;
+        conn.watchingPaused = false;
+        conn.videoPub = null;
+        if (conn.streamCard) {
+          if (conn.streamCard._cleanup) conn.streamCard._cleanup();
+          conn.streamCard.remove();
+          delete conn.streamCard;
+        }
+        const orphan = document.getElementById('stream-' + participant.identity);
+        if (orphan) {
+          if (orphan._cleanup) orphan._cleanup();
+          orphan.remove();
+        }
+        conn.remoteStream = null;
+        playScreenSound('close');
+        updatePlaceholder();
+      } else if (publication.kind === 'audio') {
+        conn.audioPub = null;
+      }
+      updateOrAddUser(participant.identity, conn.name || 'Amigo', conn.isHost, conn.avatarUrl, conn.status);
+      renderAvailableStreams();
+    });
+
+    lk.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      handleRemoteTrackSubscribed(track, publication, participant);
+    });
+
+    lk.on(RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
+      handleRemoteTrackUnsubscribed(track, publication, participant);
+    });
+
+    lk.on(RoomEvent.DataReceived, (payload, participant) => {
+      try {
+        const text = new TextDecoder().decode(payload);
+        const data = JSON.parse(text);
+        if (participant && participant.identity !== myPeerId) {
+          handleDataMessage(participant.identity, data);
+        }
+      } catch (e) {}
+    });
+
+    lk.on(RoomEvent.Reconnecting, () => {
+      lkReconnecting = true;
+      updateStatus(`Reconectando à sala ${room}...`, false);
+      showToast('🔄 Conexão instável, reconectando ao LiveKit...', 'warn');
+    });
+
+    lk.on(RoomEvent.Reconnected, () => {
+      lkReconnecting = false;
+      lkConnected = true;
+      updateStatus(`🟢 Sala: ${room}`, true);
+      showToast('✅ Reconectado à sala!', 'success');
+      window.RoxyLiveKit.applyLowLatencyToRoom(lk);
+    });
+
+    lk.on(RoomEvent.Disconnected, () => {
+      if (lkRoom !== lk) return;
+      lkConnected = false;
+      lkReconnecting = false;
+      updateStatus('Desconectado', false);
+      showToast('⚠️ Desconectado da sala.', 'warn');
+    });
+
+    await lk.connect(tokenData.url, tokenData.token, {
+      autoSubscribe: true,
+    });
+
+    lkConnected = true;
+    lkReconnecting = false;
+    window.RoxyLiveKit.applyLowLatencyToRoom(lk);
+
+    // Determina visualmente como "Host" se for o primeiro participante na sala (sem perder compatibilidade SFU)
+    isHost = lk.remoteParticipants.size === 0;
+    const latestId = getLocalIdentity();
+    myName = latestId.name;
+
+    try {
+      await lk.localParticipant.setMetadata(JSON.stringify(buildLocalParticipantMetadata(latestId)));
+    } catch (e) {}
+
+    updateStatus(isHost ? `👑 Sala: ${room}` : `🟢 Sala: ${room}`, true);
+    updateOrAddUser(myPeerId, myName + ' (Você)', isHost, latestId.avatarUrl, latestId.status);
+    showToast(`✅ Conectado à sala ${room} (LiveKit SFU)!`, 'success');
+
+    // Sincroniza participantes já presentes na sala
+    lk.remoteParticipants.forEach((participant) => {
+      const conn = syncParticipantEntry(participant);
+      participant.trackPublications.forEach((pub) => {
+        if (pub.kind === 'video') {
+          if (conn) {
+            conn.videoPub = pub;
+            conn.isStreamingRemote = true;
+            conn.watchingPaused = !autoOpenStreams;
+          }
+          if (pub.track && autoOpenStreams) {
+            handleRemoteTrackSubscribed(pub.track, pub, participant);
+          }
+        } else if (pub.kind === 'audio') {
+          if (conn) conn.audioPub = pub;
+          if (pub.track && autoOpenStreams) {
+            handleRemoteTrackSubscribed(pub.track, pub, participant);
+          }
+        }
+      });
+    });
+
+    renderAvailableStreams();
+
     if (autoStartStream) openSourcePicker();
-  });
-
-  peer.on('error', (err) => {
-    if (err.type === 'unavailable-id') {
-      // Room already has an active host! Connect as client/viewer!
-      console.log(`[Host] Sala ${room} já possui um Host ativo (${hostPeerId}). Conectando como participante...`);
-      updateStatus(`Conectando à sala ${room}...`, false);
-      try { peer.destroy(); } catch(e) {}
-      peer = null;
-      connectAsClient(room, hostPeerId, autoStartStream);
-    } else {
-      console.warn('[Peer Error]', err);
-      showToast('❌ Erro de conexão P2P: ' + (err.message || err.type), 'error');
-      updateStatus('Erro na Conexão', false);
-    }
-  });
-
-  setupPeerHandlers();
+  } catch (err) {
+    console.error('[LiveKit] Erro ao conectar na sala:', err);
+    lkConnected = false;
+    lkRoom = null;
+    updateStatus('Erro na Conexão', false);
+    showToast('❌ Erro ao conectar (LiveKit): ' + (err?.message || err), 'error', 6000);
+  }
 }
 const joinRoom = joinOrCreateRoom;
 window.joinRoom = joinOrCreateRoom;
 
-function connectAsClient(room, hostPeerId, autoStartStream = false) {
-  isHost = false;
-  currentRoomId = room;
-  document.getElementById('roomId').value = room;
-  saveSettings();
-
-  if (peer && !peer.destroyed) {
-    try { peer.destroy(); } catch(e) {}
-    peer = null;
-  }
-
-  activeConnections = {};
-  clearUserList();
-  document.querySelectorAll('.stream-card').forEach(c => { if (c._cleanup) c._cleanup(); c.remove(); });
-  updatePlaceholder();
-
-  myName = getLocalIdentity().name;
-  updateStatus(`Conectando à sala ${room}...`, false);
-
-  const clientOpts = {
-    host: PEER_HOST, port: PEER_PORT, path: PEER_PATH, secure: PEER_SECURE,
-    config: { iceServers: ICE_SERVERS }
-  };
-
-  peer = new Peer(clientOpts);
-
-  peer.on('open', (id) => {
-    myPeerId = id;
-    const localId = getLocalIdentity();
-    myName = localId.name;
-    updateStatus(`🟢 Sala: ${room}`, true);
-    updateOrAddUser(myPeerId, myName + ' (Você)', false, localId.avatarUrl);
-    showToast(`✅ Conectado à sala ${room}!`, 'success');
-
-    // Connect data channel to Host
-    console.log(`[Client] Conectando data channel ao Host ${hostPeerId}...`);
-    connectToPeer(hostPeerId, 'Host', true);
-
-    if (autoStartStream) openSourcePicker();
-  });
-
-  peer.on('error', (err) => {
-    console.warn('[Client Peer Error]', err);
-    if (err.type === 'peer-unavailable') {
-      // Self-healing: if host was not found, become host of this room automatically!
-      console.log(`[Client] Host de "${room}" não encontrado. Criando sala como Host...`);
-      try { peer.destroy(); } catch(e) {}
-      peer = null;
-      joinOrCreateRoom(room, autoStartStream);
-    } else {
-      showToast('❌ Erro ao conectar: ' + (err.message || err.type), 'error');
-      updateStatus('Desconectado', false);
-    }
-  });
-
-  setupPeerHandlers();
-}
-
-function setupPeerHandlers() {
-  peer.on('connection', (conn) => {
-    setupDataConnection(conn, conn.peer, conn.metadata?.name || 'Amigo');
-  });
-
-  peer.on('call', (call) => {
-    handleIncomingCall(call);
-  });
-
-  peer.on('disconnected', () => {
-    if (peer && !peer.destroyed) {
-      console.warn('[PeerJS] Sinalização desconectada, reconectando...');
-      setTimeout(() => {
-        if (peer && !peer.destroyed && peer.disconnected) {
-          try { peer.reconnect(); } catch(e) {}
-        }
-      }, 3000);
-    }
-  });
-}
-
-function connectToPeer(targetPeerId, defaultName, isTargetHost = false) {
-  if (!peer || peer.destroyed || !targetPeerId || targetPeerId === myPeerId) return;
-  if (activeConnections[targetPeerId]?.dataConn) return;
-
-  const localId = getLocalIdentity();
-  myName = localId.name;
-  console.log(`[Mesh] Conectando data channel a ${targetPeerId} (${defaultName})...`);
-  const conn = peer.connect(targetPeerId, {
-    metadata: { name: myName, avatarUrl: localId.avatarUrl, peerId: myPeerId, isHost: isHost },
-    reliable: true
-  });
-  setupDataConnection(conn, targetPeerId, defaultName, isTargetHost);
-}
-
-function setupDataConnection(conn, peerId, defaultName, isTargetHost = false) {
-  const isHostId = isTargetHost || peerId.startsWith(ROOM_PREFIX);
-
-  const handleOpen = () => {
-    console.log(`[Mesh] Data channel aberto com ${peerId}`);
-    if (!activeConnections[peerId]) activeConnections[peerId] = {};
-    activeConnections[peerId].dataConn = conn;
-
-    const localId = getLocalIdentity();
-    myName = localId.name;
-
-    // Send hello with our actual name, Discord avatar and role
-    const localProfile = sanitizeRemoteProfile(localId);
-    try {
-      conn.send({
-        type: 'hello',
-        name: myName,
-        avatarUrl: localId.avatarUrl,
-        status: localId.status,
-        peerId: myPeerId,
-        isHost: isHost,
-        isStreaming: isStreaming,
-        profile: localProfile
-      });
-      conn.send({ type: 'requestStream', peerId: myPeerId });
-    } catch(e) {}
-
-    // If I am Host: send full room state to new peer and announce to existing peers!
-    if (isHost) {
-      const currentPeers = [{ peerId: myPeerId, name: myName, avatarUrl: localId.avatarUrl, status: localId.status, isHost: true, isStreaming: isStreaming, profile: localProfile }];
-      Object.entries(activeConnections).forEach(([id, c]) => {
-        if (id !== peerId) {
-          currentPeers.push({
-            peerId: id,
-            name: c.name || 'Amigo',
-            avatarUrl: c.avatarUrl || '',
-            status: sanitizePeerStatus(c.status),
-            isHost: false,
-            isStreaming: !!c.isStreamingRemote,
-            profile: c.profile || null
-          });
-        }
-      });
-
-      try {
-        conn.send({
-          type: 'roomState',
-          hostName: myName,
-          hostAvatarUrl: localId.avatarUrl,
-          hostStatus: localId.status,
-          hostStreaming: isStreaming,
-          hostProfile: localProfile,
-          peers: currentPeers
-        });
-      } catch(e) {}
-
-      // Announce to other peers
-      const newPeerName = activeConnections[peerId]?.name || defaultName || 'Amigo';
-      const newPeerAvatar = activeConnections[peerId]?.avatarUrl || '';
-      const newPeerStatus = sanitizePeerStatus(activeConnections[peerId]?.status);
-      const newPeerStreaming = !!activeConnections[peerId]?.isStreamingRemote;
-      const newPeerProfile = activeConnections[peerId]?.profile || null;
-      Object.entries(activeConnections).forEach(([id, c]) => {
-        if (id !== peerId && c.dataConn?.open) {
-          try {
-            c.dataConn.send({
-              type: 'peerJoined',
-              peerId: peerId,
-              name: newPeerName,
-              avatarUrl: newPeerAvatar,
-              status: newPeerStatus,
-              isStreaming: newPeerStreaming,
-              profile: newPeerProfile
-            });
-          } catch(e) {}
-        }
-      });
-    }
-
-    // If I am already streaming, call this peer immediately!
-    if (isStreaming && myStream) {
-      console.log(`[Stream] Enviando transmissão ativa para novo peer ${peerId}...`);
-      callPeer(peerId, myStream);
-    }
-  };
-
-  if (conn.open) {
-    handleOpen();
-  } else {
-    conn.on('open', handleOpen);
-  }
-
-  conn.on('data', (data) => {
-    handleDataMessage(peerId, data);
-  });
-
-  conn.on('close', () => {
-    removePeer(peerId);
-  });
-
-  conn.on('error', (err) => {
-    console.warn(`[DataConn] Erro com ${peerId}:`, err);
-    removePeer(peerId);
-  });
-}
-
 function handleDataMessage(fromPeerId, data) {
   if (!data || !data.type) return;
 
-  if (activeConnections[fromPeerId]) {
-    activeConnections[fromPeerId].lastSeen = Date.now();
-  }
-
   switch (data.type) {
-    case 'ping': {
-      if (activeConnections[fromPeerId]?.dataConn?.open) {
-        try { activeConnections[fromPeerId].dataConn.send({ type: 'pong', peerId: myPeerId }); } catch(e) {}
-      }
-      break;
-    }
-
-    case 'pong': {
-      if (activeConnections[fromPeerId]) {
-        activeConnections[fromPeerId].lastSeen = Date.now();
-      }
-      break;
-    }
-
-    case 'hello': {
-      // Remote peer sent their REAL name, Discord avatar, status and host status!
-      if (!activeConnections[fromPeerId]) activeConnections[fromPeerId] = {};
-      activeConnections[fromPeerId].name = data.name;
-      activeConnections[fromPeerId].status = sanitizePeerStatus(data.status);
-      if (typeof data.isStreaming === 'boolean') {
-        activeConnections[fromPeerId].isStreamingRemote = data.isStreaming;
-      }
-      const safeAvatar = sanitizeDiscordAvatar(data.avatarUrl);
-      if (safeAvatar) activeConnections[fromPeerId].avatarUrl = safeAvatar;
-      if (data.profile) storeRemotePeerProfile(fromPeerId, data.profile);
-      const isRemoteHost = !!data.isHost || fromPeerId.startsWith(ROOM_PREFIX);
-
-      updateOrAddUser(fromPeerId, data.name, isRemoteHost, activeConnections[fromPeerId].avatarUrl, activeConnections[fromPeerId].status);
-      renderAvailableStreams();
-      showToast(`👋 ${data.name} entrou na sala!`);
-
-      // If we are Host, broadcast updated name, avatar & status to others
-      if (isHost) {
-        Object.entries(activeConnections).forEach(([id, c]) => {
-          if (id !== fromPeerId && c.dataConn?.open) {
-            try {
-              c.dataConn.send({
-                type: 'peerUpdated',
-                peerId: fromPeerId,
-                name: data.name,
-                avatarUrl: activeConnections[fromPeerId].avatarUrl || '',
-                status: activeConnections[fromPeerId].status,
-                profile: activeConnections[fromPeerId].profile || null
-              });
-            } catch(e) {}
-          }
-        });
-      }
-
-      // If we are currently streaming, send stream to this peer!
-      if (isStreaming && myStream) {
-        callPeer(fromPeerId, myStream);
-      }
-      break;
-    }
-
-    case 'roomState': {
-      // Sent by Host: contains hostName and list of all peers in room
-      if (data.hostName) {
-        const hostAvatar = sanitizeDiscordAvatar(data.hostAvatarUrl);
-        const hostStatus = sanitizePeerStatus(data.hostStatus);
-        if (!activeConnections[fromPeerId]) activeConnections[fromPeerId] = {};
-        activeConnections[fromPeerId].name = data.hostName;
-        activeConnections[fromPeerId].status = hostStatus;
-        if (hostAvatar) activeConnections[fromPeerId].avatarUrl = hostAvatar;
-        if (data.hostProfile) storeRemotePeerProfile(fromPeerId, data.hostProfile);
-        if (typeof data.hostStreaming === 'boolean') {
-          activeConnections[fromPeerId].isStreamingRemote = data.hostStreaming;
-        }
-        updateOrAddUser(fromPeerId, data.hostName, true, hostAvatar, hostStatus);
-      }
-
-      if (Array.isArray(data.peers)) {
-        data.peers.forEach(p => {
-          if (p.peerId !== myPeerId) {
-            const peerAvatar = sanitizeDiscordAvatar(p.avatarUrl);
-            const peerStatus = sanitizePeerStatus(p.status);
-            if (!activeConnections[p.peerId]) activeConnections[p.peerId] = {};
-            activeConnections[p.peerId].name = p.name;
-            activeConnections[p.peerId].status = peerStatus;
-            if (peerAvatar) activeConnections[p.peerId].avatarUrl = peerAvatar;
-            if (p.profile) storeRemotePeerProfile(p.peerId, p.profile);
-            if (typeof p.isStreaming === 'boolean') {
-              activeConnections[p.peerId].isStreamingRemote = p.isStreaming;
-            }
-            updateOrAddUser(p.peerId, p.name, !!p.isHost, peerAvatar, peerStatus);
-
-            // Connect to other peers in room!
-            // Tie-break: only connect if myPeerId is lexicographically smaller
-            if (!p.isHost && myPeerId < p.peerId) {
-              if (!activeConnections[p.peerId]?.dataConn) {
-                connectToPeer(p.peerId, p.name, false);
-              }
-            }
-          }
-        });
-      }
-      renderAvailableStreams();
-      break;
-    }
-
-    case 'peerJoined': {
-      // Sent by Host to all existing peers when a new peer joins
-      if (data.peerId !== myPeerId) {
-        const peerAvatar = sanitizeDiscordAvatar(data.avatarUrl);
-        const peerStatus = sanitizePeerStatus(data.status);
-        if (!activeConnections[data.peerId]) activeConnections[data.peerId] = {};
-        activeConnections[data.peerId].name = data.name;
-        activeConnections[data.peerId].status = peerStatus;
-        if (peerAvatar) activeConnections[data.peerId].avatarUrl = peerAvatar;
-        if (data.profile) storeRemotePeerProfile(data.peerId, data.profile);
-        if (typeof data.isStreaming === 'boolean') {
-          activeConnections[data.peerId].isStreamingRemote = data.isStreaming;
-        }
-        updateOrAddUser(data.peerId, data.name, false, peerAvatar, peerStatus);
-        renderAvailableStreams();
-        showToast(`👋 ${data.name} entrou na sala!`);
-
-        // Connect to the new peer if our ID is smaller
-        if (myPeerId < data.peerId) {
-          if (!activeConnections[data.peerId]?.dataConn) {
-            connectToPeer(data.peerId, data.name, false);
-          }
-        }
-      }
-      break;
-    }
-
     case 'peerUpdated': {
-      if (data.peerId !== myPeerId) {
-        const isRemoteHost = data.peerId.startsWith(ROOM_PREFIX);
+      if (fromPeerId !== myPeerId) {
         const peerAvatar = sanitizeDiscordAvatar(data.avatarUrl);
-        const peerStatus = sanitizePeerStatus(data.status || activeConnections[data.peerId]?.status);
-        if (!activeConnections[data.peerId]) activeConnections[data.peerId] = {};
-        activeConnections[data.peerId].name = data.name;
-        activeConnections[data.peerId].status = peerStatus;
-        if (peerAvatar) activeConnections[data.peerId].avatarUrl = peerAvatar;
-        if (data.profile) storeRemotePeerProfile(data.peerId, data.profile);
-        updateOrAddUser(data.peerId, data.name, isRemoteHost, peerAvatar, peerStatus);
-      }
-      break;
-    }
-
-    case 'peerLeft': {
-      if (data.peerId && data.peerId !== myPeerId) {
-        removePeer(data.peerId);
-      }
-      break;
-    }
-
-    case 'requestStream': {
-      if (isStreaming && myStream) {
-        callPeer(fromPeerId, myStream, true);
-      }
-      break;
-    }
-
-    case 'stopWatching': {
-      const c = activeConnections[fromPeerId];
-      if (c) {
-        c._isCalling = false;
-        if (c.outgoingCall) {
-          try { c.outgoingCall.close(); } catch(e) {}
-          delete c.outgoingCall;
-        }
+        const peerStatus = sanitizePeerStatus(data.status || activeConnections[fromPeerId]?.status);
+        if (!activeConnections[fromPeerId]) activeConnections[fromPeerId] = {};
+        activeConnections[fromPeerId].name = data.name || activeConnections[fromPeerId].name || 'Amigo';
+        activeConnections[fromPeerId].status = peerStatus;
+        if (peerAvatar) activeConnections[fromPeerId].avatarUrl = peerAvatar;
+        if (data.profile) storeRemotePeerProfile(fromPeerId, data.profile);
+        updateOrAddUser(fromPeerId, activeConnections[fromPeerId].name, isRemotePeerHost(fromPeerId), peerAvatar, peerStatus);
       }
       break;
     }
@@ -702,55 +615,37 @@ function handleDataMessage(fromPeerId, data) {
     case 'streamStarted': {
       if (!activeConnections[fromPeerId]) activeConnections[fromPeerId] = {};
       activeConnections[fromPeerId].isStreamingRemote = true;
-      activeConnections[fromPeerId].watchingPaused = false;
-      {
-        const c = activeConnections[fromPeerId];
-        updateOrAddUser(fromPeerId, c.name || data.name || 'Amigo', fromPeerId.startsWith(ROOM_PREFIX), c.avatarUrl);
-      }
+      const c = activeConnections[fromPeerId];
+      updateOrAddUser(fromPeerId, c.name || data.name || 'Amigo', isRemotePeerHost(fromPeerId), c.avatarUrl, c.status);
       renderAvailableStreams();
-      showToast(`📹 ${data.name} começou a transmitir!`, 'success');
-      if (activeConnections[fromPeerId]?.dataConn?.open) {
-        try {
-          activeConnections[fromPeerId].dataConn.send({ type: 'requestStream', peerId: myPeerId });
-        } catch(e) {}
-      }
       break;
     }
 
     case 'streamStopped': {
       if (activeConnections[fromPeerId]) {
-        const hadOpenCard = !!activeConnections[fromPeerId].streamCard || !!document.getElementById('stream-' + fromPeerId);
-        activeConnections[fromPeerId].isStreamingRemote = false;
-        activeConnections[fromPeerId].watchingPaused = false;
-        if (activeConnections[fromPeerId].streamCard) {
-          if (activeConnections[fromPeerId].streamCard._cleanup) activeConnections[fromPeerId].streamCard._cleanup();
-          activeConnections[fromPeerId].streamCard.remove();
-          delete activeConnections[fromPeerId].streamCard;
-        }
-        if (activeConnections[fromPeerId].incomingCall) {
-          try { activeConnections[fromPeerId].incomingCall.close(); } catch(e) {}
-          delete activeConnections[fromPeerId].incomingCall;
-        }
-        if (hadOpenCard) playScreenSound('close');
         const c = activeConnections[fromPeerId];
-        updateOrAddUser(fromPeerId, c.name || data.name || 'Amigo', fromPeerId.startsWith(ROOM_PREFIX), c.avatarUrl);
+        const hadOpenCard = !!c.streamCard || !!document.getElementById('stream-' + fromPeerId);
+        c.isStreamingRemote = false;
+        c.watchingPaused = false;
+        if (c.streamCard) {
+          if (c.streamCard._cleanup) c.streamCard._cleanup();
+          c.streamCard.remove();
+          delete c.streamCard;
+        }
+        const orphan = document.getElementById('stream-' + fromPeerId);
+        if (orphan) {
+          if (orphan._cleanup) orphan._cleanup();
+          orphan.remove();
+        }
+        c.remoteStream = null;
+        if (hadOpenCard) playScreenSound('close');
+        updateOrAddUser(fromPeerId, c.name || data.name || 'Amigo', isRemotePeerHost(fromPeerId), c.avatarUrl, c.status);
       }
       updatePlaceholder();
+      renderAvailableStreams();
       break;
     }
   }
-}
-
-function broadcastUserList() {
-  const users = [{ peerId: myPeerId, name: myName }];
-  Object.entries(activeConnections).forEach(([id, c]) => {
-    users.push({ peerId: id, name: c.name || 'Amigo' });
-  });
-  Object.values(activeConnections).forEach(c => {
-    if (c.dataConn?.open) {
-      try { c.dataConn.send({ type: 'userList', users }); } catch(e) {}
-    }
-  });
 }
 
 function updateStatus(text, connected) {
@@ -792,14 +687,13 @@ function updateStatus(text, connected) {
     roomId: room,
     connected: !!connected,
     isHost: !!isHost,
-    // getElementsByClassName é uma coleção viva: .length não re-parseia seletor
     userCount: userListEl ? userListEl.getElementsByClassName('user-item').length : 0
   });
 }
 
 function removePeer(peerId) {
   if (!peerId) return;
-  console.log(`[Mesh] Removendo peer ${peerId} da sala e limpando transmissões...`);
+  console.log(`[LiveKit] Removendo participante ${peerId} da sala e limpando transmissões...`);
 
   if (activeConnections[peerId]) {
     if (activeConnections[peerId].streamCard) {
@@ -807,19 +701,9 @@ function removePeer(peerId) {
       activeConnections[peerId].streamCard.remove();
       delete activeConnections[peerId].streamCard;
     }
-    if (activeConnections[peerId].outgoingCall) {
-      try { activeConnections[peerId].outgoingCall.close(); } catch(e) {}
-    }
-    if (activeConnections[peerId].incomingCall) {
-      try { activeConnections[peerId].incomingCall.close(); } catch(e) {}
-    }
-    if (activeConnections[peerId].dataConn) {
-      try { activeConnections[peerId].dataConn.close(); } catch(e) {}
-    }
     delete activeConnections[peerId];
   }
 
-  // Also query DOM for any orphaned stream cards for this peer
   const orphanCard = document.getElementById('stream-' + peerId);
   if (orphanCard) {
     if (orphanCard._cleanup) orphanCard._cleanup();
@@ -829,60 +713,17 @@ function removePeer(peerId) {
   removeUserFromList(peerId);
   updateUserCount();
   updatePlaceholder();
-
-  // If Host, broadcast peerLeft to all remaining peers
-  if (isHost) {
-    Object.values(activeConnections).forEach(c => {
-      if (c.dataConn?.open) {
-        try { c.dataConn.send({ type: 'peerLeft', peerId }); } catch(e) {}
-      }
-    });
-  }
+  renderAvailableStreams();
 }
 
-// ─── Room Heartbeat & Stale Peer Cleanup (every 2.5s) ─────────────────────────
-setInterval(() => {
-  if (!peer || peer.destroyed || !currentRoomId) return;
-  const now = Date.now();
-
-  // Laço direto (sem Object.entries) para não alocar um array de pares a cada 2,5 s
-  const stale = [];
-  for (const peerId in activeConnections) {
-    const connInfo = activeConnections[peerId];
-    if (!connInfo) continue;
-
-    // Send ping
-    if (connInfo.dataConn?.open) {
-      try { connInfo.dataConn.send({ type: 'ping', peerId: myPeerId }); } catch(e) {}
-    }
-
-    // Check timeout (stale after 6s of no response)
-    const lastSeen = connInfo.lastSeen || now;
-    if (now - lastSeen > 6000) stale.push(peerId);
-  }
-  if (stale.length) {
-    for (const peerId of stale) {
-      console.warn(`[Mesh] Peer ${peerId} sem resposta ha mais de 6s. Desconectando...`);
-      removePeer(peerId);
-    }
-  }
-}, 2500);
-
-// Notify peers immediately on window close / navigation
+// Notifica saída e encerra conexão LiveKit ao fechar a janela
 window.addEventListener('beforeunload', () => {
   if (isStreaming && myStream) {
     stopStream();
   }
-  Object.values(activeConnections).forEach(c => {
-    if (c.dataConn?.open) {
-      try {
-        c.dataConn.send({ type: 'peerLeft', peerId: myPeerId });
-        c.dataConn.send({ type: 'streamStopped', peerId: myPeerId });
-      } catch(e) {}
-    }
-  });
-  if (peer && !peer.destroyed) {
-    try { peer.destroy(); } catch(e) {}
+  if (lkRoom) {
+    try { lkRoom.disconnect(); } catch(e) {}
+    lkRoom = null;
   }
 });
 
@@ -1139,22 +980,26 @@ function scheduleAudioDiag() {
     if (!isStreaming) return;
     const track = myStream?.getAudioTracks?.()[0];
     let sent = [];
-    for (const [pid, c] of Object.entries(activeConnections)) {
-      const pc = c.outgoingCall?.peerConnection;
-      if (!pc) continue;
-      try {
+    try {
+      const pc = lkRoom?.engine?.pcManager?.publisher?.pc;
+      if (pc) {
         const aSender = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
-        if (!aSender) { sent.push('SEM sender de áudio'); continue; }
-        const stats = await aSender.getStats();
-        stats.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'audio') sent.push(r.bytesSent + ' B'); });
-      } catch (e) {}
-    }
+        if (!aSender) {
+          sent.push('SEM sender de áudio');
+        } else {
+          const stats = await aSender.getStats();
+          stats.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'audio') sent.push(r.bytesSent + ' B'); });
+        }
+      }
+    } catch (e) {}
     const msg = `🔎 Áudio [${label}] ctx=${_cleanAudioCtx ? _cleanAudioCtx.state : 'null'} ` +
       `ws=${_cleanAudioWs ? _cleanAudioWs.readyState : 'null'} pacotes=${_audioPktCount} ` +
       `pico=${_audioOutPeak.toFixed(3)} trilha=${track ? track.readyState + (track.muted ? '/muted' : '') : 'NENHUMA'} ` +
-      `enviado=${sent.length ? sent.join(',') : 'sem peers'}`;
+      `enviado=${sent.length ? sent.join(',') : 'aguardando SFU'}`;
     console.log(msg);
-    showToast(msg, (track && _audioPktCount > 0) ? 'success' : 'error', 9000);
+    if (modoDevAtivo || !track || _audioPktCount === 0) {
+      showToast(msg, (track && _audioPktCount > 0) ? 'success' : 'error', 7000);
+    }
   };
   setTimeout(() => run('4s'), 4000);
   setTimeout(() => run('15s'), 15000);
@@ -1352,13 +1197,56 @@ async function startStream(sourceId, excludePid) {
   // Notify C++ backend to confirm stream is active (if not already started by initCleanAudioTrack)
   if (window.mdpBridge && !wantAudio) window.mdpBridge.send('startStream');
 
-  // Broadcast to all connected peers in room (one call per peer)
-  Object.keys(activeConnections).forEach(peerId => {
-    callPeer(peerId, stream);
-    if (activeConnections[peerId].dataConn?.open) {
-      try { activeConnections[peerId].dataConn.send({ type: 'streamStarted', name: myName }); } catch(e) {}
+  // Publica UMA única vez para o LiveKit Cloud SFU (zero duplicação de encode por espectador!)
+  if (lkRoom && lkConnected && lkSDK) {
+    try {
+      const rawBitrate = parseInt(document.getElementById('bitrateSelect').value) || 8000000;
+      const limitMbps = document.getElementById('limitMbpsToggle')?.checked !== false;
+      const totalMaxMbps = parseInt(document.getElementById('mbpsInput')?.value) || 30;
+      const targetBitrate = limitMbps
+        ? Math.min(rawBitrate, totalMaxMbps * 1000000)
+        : rawBitrate;
+
+      const videoTrack = stream.getVideoTracks()[0];
+      const audioTrack = stream.getAudioTracks()[0];
+      const TrackSource = lkSDK.Track?.Source || {};
+      const videoSource = sourceId === '__camera__'
+        ? (TrackSource.Camera || 'camera')
+        : (TrackSource.ScreenShare || 'screen_share');
+      const audioSource = sourceId === '__camera__'
+        ? (TrackSource.Microphone || 'microphone')
+        : (TrackSource.ScreenShareAudio || 'screen_share_audio');
+
+      if (videoTrack) {
+        const videoOpts = window.RoxyLiveKit.buildVideoPublishOptions({
+          source: videoSource,
+          fps,
+          maxBitrate: targetBitrate,
+        });
+        lkVideoPub = await lkRoom.localParticipant.publishTrack(videoTrack, videoOpts);
+      }
+
+      if (audioTrack) {
+        const audioOpts = window.RoxyLiveKit.buildAudioPublishOptions({
+          source: audioSource,
+          maxBitrate: 128000,
+        });
+        lkAudioPub = await lkRoom.localParticipant.publishTrack(audioTrack, audioOpts);
+      }
+
+      await window.RoxyLiveKit.publishData(lkRoom, { type: 'streamStarted', name: myName });
+      try {
+        await lkRoom.localParticipant.setMetadata(JSON.stringify(buildLocalParticipantMetadata(getLocalIdentity())));
+      } catch (e) {}
+    } catch (pubErr) {
+      console.error('[LiveKit] Falha ao publicar transmissão:', pubErr);
+      showToast('❌ Falha ao publicar no LiveKit: ' + (pubErr?.message || pubErr), 'error', 5000);
+      stopStream();
+      return;
     }
-  });
+  } else {
+    showToast('⚠️ Entre em uma sala LiveKit antes de transmitir.', 'warn');
+  }
 
   if (wantAudio) scheduleAudioDiag();
 
@@ -1403,16 +1291,28 @@ function stopStream() {
     ownCard.remove();
   }
 
-  Object.entries(activeConnections).forEach(([peerId, c]) => {
-    c._isCalling = false;
-    if (c.outgoingCall) {
-      try { c.outgoingCall.close(); } catch(e) {}
-      delete c.outgoingCall;
-    }
-    if (c.dataConn?.open) {
-      try { c.dataConn.send({ type: 'streamStopped', name: myName }); } catch(e) {}
-    }
-  });
+  if (lkRoom && lkRoom.localParticipant) {
+    try {
+      if (lkVideoPub?.track) {
+        lkRoom.localParticipant.unpublishTrack(lkVideoPub.track, true);
+      } else if (lkVideoPub?.trackSid) {
+        lkRoom.localParticipant.unpublishTrack(lkVideoPub.trackSid);
+      }
+    } catch (e) {}
+    try {
+      if (lkAudioPub?.track) {
+        lkRoom.localParticipant.unpublishTrack(lkAudioPub.track, true);
+      } else if (lkAudioPub?.trackSid) {
+        lkRoom.localParticipant.unpublishTrack(lkAudioPub.trackSid);
+      }
+    } catch (e) {}
+    window.RoxyLiveKit.publishData(lkRoom, { type: 'streamStopped', name: myName });
+    try {
+      lkRoom.localParticipant.setMetadata(JSON.stringify(buildLocalParticipantMetadata(getLocalIdentity())));
+    } catch (e) {}
+  }
+  lkVideoPub = null;
+  lkAudioPub = null;
 
   if (window.mdpBridge) window.mdpBridge.send('stopStream');
 
@@ -1422,305 +1322,13 @@ function stopStream() {
   if (btnText) btnText.textContent = 'Transmitir minha tela';
   else btn.querySelector('span').textContent = '📹 Transmitir Minha Tela';
   const stageStatus = document.getElementById('stageTransmissionStatus');
-  if (stageStatus) stageStatus.textContent = (peer && !peer.destroyed && !peer.disconnected) ? 'conectado •' : 'aguardando transmissão •';
+  if (stageStatus) stageStatus.textContent = (lkRoom && lkConnected) ? 'conectado •' : 'aguardando transmissão •';
 
   playScreenSound('close');
   showToast('⏹️ Transmissão encerrada.');
   updatePlaceholder();
   window.roxyDiscord?.onStreamStateChanged({ streaming: false });
   if (typeof window.refreshSelfRoomIdentity === 'function') window.refreshSelfRoomIdentity();
-}
-
-function callPeer(peerId, stream, force = false) {
-  if (!peer || peer.destroyed || !stream) return;
-  if (!activeConnections[peerId]) activeConnections[peerId] = {};
-
-  const connInfo = activeConnections[peerId];
-
-  if (force) {
-    connInfo._isCalling = false;
-    if (connInfo.outgoingCall) {
-      try { connInfo.outgoingCall.close(); } catch(e) {}
-      delete connInfo.outgoingCall;
-    }
-  } else {
-    // Strictly prevent duplicate calls: if we already have an active call, do nothing!
-    if (connInfo.outgoingCall) {
-      const pc = connInfo.outgoingCall.peerConnection;
-      if (pc && pc.connectionState !== 'closed' && pc.connectionState !== 'failed') {
-        return;
-      }
-    }
-
-    if (connInfo._isCalling) {
-      return;
-    }
-  }
-  connInfo._isCalling = true;
-
-  try {
-    console.log(`[WebRTC] Chamando peer ${peerId} para transmitir tela...`);
-    const call = peer.call(peerId, stream, { metadata: { name: myName } });
-    if (!call) {
-      connInfo._isCalling = false;
-      return;
-    }
-    connInfo.outgoingCall = call;
-
-    const targetHeight = parseInt(document.getElementById('resSelect').value) || 720;
-    const fps = parseInt(document.getElementById('fpsSelect').value) || 60;
-    const rawBitrate = parseInt(document.getElementById('bitrateSelect').value) || 3500000;
-    const limitMbps = document.getElementById('limitMbpsToggle')?.checked !== false;
-    const totalMaxMbps = parseInt(document.getElementById('mbpsInput')?.value) || 30;
-
-    let targetBitrate = rawBitrate;
-    if (limitMbps) {
-      const peerCount = Math.max(1, Object.keys(activeConnections).length);
-      targetBitrate = Math.min(rawBitrate, Math.floor((totalMaxMbps * 1000000) / peerCount));
-    }
-
-    // Prioritize hardware-accelerated video codecs (H.264 packetization-mode=1 / VP8)
-    try {
-      if (call.peerConnection && typeof RTCRtpSender.getCapabilities === 'function') {
-        const caps = RTCRtpSender.getCapabilities('video');
-        if (caps && caps.codecs) {
-          // Hardware H.264 profiles (packetization-mode=1, profile 42e01f / 4d001f / 64001f)
-          const h264Hw = caps.codecs.filter(c => 
-            c.mimeType.toLowerCase() === 'video/h264' &&
-            c.sdpFmtpLine && c.sdpFmtpLine.includes('packetization-mode=1')
-          );
-          const h264Rest = caps.codecs.filter(c => 
-            c.mimeType.toLowerCase() === 'video/h264' &&
-            (!c.sdpFmtpLine || !c.sdpFmtpLine.includes('packetization-mode=1'))
-          );
-          const vp8 = caps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/vp8');
-          const others = caps.codecs.filter(c => 
-            c.mimeType.toLowerCase() !== 'video/h264' && c.mimeType.toLowerCase() !== 'video/vp8'
-          );
-          const sorted = [...h264Hw, ...vp8, ...h264Rest, ...others];
-          call.peerConnection.getTransceivers().forEach(tr => {
-            if (tr.sender?.track?.kind === 'video' && typeof tr.setCodecPreferences === 'function') {
-              tr.setCodecPreferences(sorted);
-            }
-          });
-        }
-      }
-    } catch(e) {}
-
-    let currentAdaptedBitrate = targetBitrate;
-    let currentScale = 1.0;
-    let abrInterval = null;
-
-    const applyBitrate = (customBitrate = null, customScale = null) => {
-      try {
-        if (call.peerConnection) {
-          const bRate = customBitrate !== null ? customBitrate : currentAdaptedBitrate;
-          const sScale = customScale !== null ? customScale : currentScale;
-
-          call.peerConnection.getSenders().forEach(sender => {
-            if (sender.track && sender.track.kind === 'video') {
-              try {
-                const params = sender.getParameters();
-                if (params && params.encodings && params.encodings.length > 0) {
-                  params.encodings[0].maxBitrate = bRate;
-                  params.encodings[0].maxFramerate = Math.min(fps, 60);
-                  params.encodings[0].networkPriority = 'high';
-                  // Maintain-framerate: Mantém os 60 FPS fluidos sem sobrecarregar a CPU
-                  params.degradationPreference = 'maintain-framerate';
-
-                  let finalScale = sScale;
-                  const trackSettings = sender.track.getSettings ? sender.track.getSettings() : {};
-                  const trackHeight = trackSettings.height || 0;
-                  if (trackHeight > targetHeight && targetHeight > 0 && targetHeight < 1080) {
-                    finalScale = Math.max(sScale, trackHeight / targetHeight);
-                  }
-                  params.encodings[0].scaleResolutionDownBy = finalScale;
-
-                  sender.setParameters(params).catch(() => {});
-                }
-              } catch(e) {}
-            }
-          });
-        }
-      } catch(e) {}
-    };
-
-    // Dynamic Adaptive Bitrate (ABR): Monitoramento inteligente em tempo real
-    // - Rede estável: qualidade máxima cristalina (1080p nativo, alto bitrate).
-    // - Rede oscilando/consumindo muito: reduz progressivamente o bitrate para manter a fluidez sem travar.
-    // - Rede normalizada: recupera automaticamente a qualidade máxima!
-    const startAbrLoop = () => {
-      if (abrInterval) clearInterval(abrInterval);
-      abrInterval = setInterval(async () => {
-        if (!call || !call.peerConnection || call.peerConnection.connectionState === 'closed') {
-          clearInterval(abrInterval);
-          return;
-        }
-        try {
-          const stats = await call.peerConnection.getStats();
-          let rtt = null;
-          let fractionLost = 0;
-
-          stats.forEach(report => {
-            if (report.type === 'remote-inbound-rtp' && report.kind === 'video') {
-              if (typeof report.roundTripTime === 'number') rtt = report.roundTripTime;
-              if (typeof report.fractionLost === 'number') fractionLost = report.fractionLost;
-            } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-              if (typeof report.currentRoundTripTime === 'number') rtt = report.currentRoundTripTime;
-            }
-          });
-
-          // Diagnóstico de estabilidade
-          const isCongested = (fractionLost > 0.035) || (rtt !== null && rtt > 0.260);
-          const isHealthy = (fractionLost < 0.008) && (rtt === null || rtt < 0.150);
-
-          let updated = false;
-          if (isCongested) {
-            // Rede sob pressão: reduz suavemente (-15%) com piso seguro de 2.5 Mbps
-            const minFloor = 2500000;
-            if (currentAdaptedBitrate > minFloor) {
-              currentAdaptedBitrate = Math.max(minFloor, Math.floor(currentAdaptedBitrate * 0.85));
-              updated = true;
-            }
-            // Congestionamento grave (> 10% perda): leve ajuste de escala para não travar
-            if (fractionLost > 0.10 && currentScale < 1.33) {
-              currentScale = 1.33;
-              updated = true;
-            }
-          } else if (isHealthy) {
-            // Conexão limpa: retorna para a qualidade máxima cristalina 100% nítida
-            if (currentAdaptedBitrate < targetBitrate) {
-              currentAdaptedBitrate = Math.min(targetBitrate, Math.floor(currentAdaptedBitrate * 1.15));
-              updated = true;
-            }
-            if (currentScale > 1.0) {
-              currentScale = 1.0;
-              updated = true;
-            }
-          }
-
-          if (updated) {
-            applyBitrate(currentAdaptedBitrate, currentScale);
-          }
-        } catch (e) {}
-      }, 2000);
-    };
-
-    if (call.peerConnection) {
-      call.peerConnection.addEventListener('connectionstatechange', () => {
-        const state = call.peerConnection?.connectionState;
-        if (state === 'connected') {
-          connInfo._isCalling = false;
-          applyBitrate();
-          startAbrLoop();
-        } else if (state === 'failed' || state === 'closed') {
-          connInfo._isCalling = false;
-          if (abrInterval) clearInterval(abrInterval);
-          if (connInfo.outgoingCall === call) {
-            delete connInfo.outgoingCall;
-          }
-        }
-      });
-    }
-
-    call.on('close', () => {
-      connInfo._isCalling = false;
-      if (abrInterval) clearInterval(abrInterval);
-      if (connInfo.outgoingCall === call) {
-        delete connInfo.outgoingCall;
-      }
-    });
-
-    call.on('error', (err) => {
-      connInfo._isCalling = false;
-      if (abrInterval) clearInterval(abrInterval);
-      console.warn(`[WebRTC] Erro na chamada com ${peerId}:`, err);
-      if (connInfo.outgoingCall === call) {
-        delete connInfo.outgoingCall;
-      }
-    });
-
-    setTimeout(() => {
-      // Only unlock _isCalling if call didn't succeed or establish
-      const state = call.peerConnection?.connectionState;
-      if (!state || state === 'failed' || state === 'closed') {
-        connInfo._isCalling = false;
-      }
-    }, 5000);
-  } catch (e) {
-    connInfo._isCalling = false;
-    console.error('[WebRTC] Falha ao chamar peer:', e);
-  }
-}
-
-function handleIncomingCall(call) {
-  const peerId = call.peer;
-  console.log('[WebRTC] Chamada recebida de:', peerId);
-
-  // Close previous incoming call from same peer if one was open
-  if (activeConnections[peerId]?.incomingCall && activeConnections[peerId].incomingCall !== call) {
-    try { activeConnections[peerId].incomingCall.close(); } catch(e) {}
-  }
-
-  // Answer call to receive remote stream
-  call.answer();
-
-  // Zero-latency presentation: bypass Chromium default 100-200ms jitter buffer
-  try {
-    if (call.peerConnection) {
-      call.peerConnection.getReceivers().forEach(r => {
-        if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
-        if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
-      });
-      call.peerConnection.addEventListener('track', (e) => {
-        if (e.receiver) {
-          if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
-          if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
-        }
-      });
-    }
-  } catch(e) {}
-
-  if (!activeConnections[peerId]) activeConnections[peerId] = {};
-  activeConnections[peerId].incomingCall = call;
-  activeConnections[peerId].isStreamingRemote = true;
-  activeConnections[peerId].watchingPaused = false;
-
-  call.on('stream', (remoteStream) => {
-    console.log('[WebRTC] Stream recebido com sucesso de:', peerId, remoteStream);
-    const connInfo = activeConnections[peerId];
-    if (connInfo) connInfo.isStreamingRemote = true;
-    const name = connInfo?.name || call.metadata?.name || 'Amigo';
-
-    showRemoteStreamCard(peerId, name, remoteStream);
-    updateOrAddUser(peerId, name, peerId.startsWith(ROOM_PREFIX), connInfo?.avatarUrl);
-    showToast(`📺 Recebendo tela de ${name}!`, 'success');
-  });
-
-  call.on('close', () => {
-    const connInfo = activeConnections[peerId];
-    const hadOpenCard = !!(connInfo?.streamCard || document.getElementById('stream-' + peerId));
-    if (connInfo?.streamCard) {
-      if (connInfo.streamCard._cleanup) connInfo.streamCard._cleanup();
-      connInfo.streamCard.remove();
-      delete connInfo.streamCard;
-    }
-    if (connInfo?.incomingCall === call) {
-      delete connInfo.incomingCall;
-    }
-    if (hadOpenCard) playScreenSound('close');
-    if (connInfo) {
-      updateOrAddUser(peerId, connInfo.name || 'Amigo', peerId.startsWith(ROOM_PREFIX), connInfo.avatarUrl);
-    }
-    updatePlaceholder();
-  });
-
-  call.on('error', (err) => {
-    console.warn(`[WebRTC Incoming Error] com ${peerId}:`, err);
-    if (activeConnections[peerId]?.incomingCall === call) {
-      delete activeConnections[peerId].incomingCall;
-    }
-  });
 }
 
 // ─── Video Grid & Zoom Controls ───────────────────────────────────────────────
@@ -1744,7 +1352,7 @@ function showRemoteStreamCard(peerId, name, stream) {
   let card = document.getElementById('stream-' + peerId);
   const isNewCard = !card;
   if (!card) {
-    card = createStreamCard('stream-' + peerId, name, peerId.startsWith(ROOM_PREFIX));
+    card = createStreamCard('stream-' + peerId, name, isRemotePeerHost(peerId));
     document.getElementById('videoGrid').appendChild(card);
     if (activeConnections[peerId]) activeConnections[peerId].streamCard = card;
   }
@@ -2300,10 +1908,25 @@ function startDevStats(card, video, peerId) {
 
     let bitrateStr = '';
     let droppedStr = '';
-    const pc = activeConnections[peerId]?.incomingCall?.peerConnection || activeConnections[peerId]?.outgoingCall?.peerConnection;
-    if (pc && pc.getStats) {
+    const isSelfCard = peerId === 'stream-self';
+    let statsPromise = null;
+    if (isSelfCard) {
+      if (lkVideoPub?.track?.getRTCStatsReport) {
+        statsPromise = lkVideoPub.track.getRTCStatsReport();
+      } else if (lkRoom?.engine?.pcManager?.publisher?.pc?.getStats) {
+        statsPromise = lkRoom.engine.pcManager.publisher.pc.getStats();
+      }
+    } else {
+      const vTrack = activeConnections[peerId]?.videoPub?.track;
+      if (vTrack?.getRTCStatsReport) {
+        statsPromise = vTrack.getRTCStatsReport();
+      } else if (lkRoom?.engine?.pcManager?.subscriber?.pc?.getStats) {
+        statsPromise = lkRoom.engine.pcManager.subscriber.pc.getStats();
+      }
+    }
+    if (statsPromise) {
       try {
-        const stats = await pc.getStats();
+        const stats = await statsPromise;
         stats.forEach(report => {
           if ((report.type === 'inbound-rtp' || report.type === 'outbound-rtp') && report.kind === 'video') {
             const timeDiff = (now - lastStatTime) / 1000;
@@ -2392,7 +2015,7 @@ function createSourceCard(id, name, emoji) {
   return card;
 }
 
-// ─── Stream Watch / Leave Helpers ─────────────────────────────────────────────
+// ─── Stream Watch / Leave Helpers (LiveKit SFU Subscribe/Unsubscribe) ─────────
 function stopWatchingStream(peerId, silent = false) {
   if (!peerId) return;
   const connInfo = activeConnections[peerId];
@@ -2404,13 +2027,8 @@ function stopWatchingStream(peerId, silent = false) {
       connInfo.streamCard.remove();
       delete connInfo.streamCard;
     }
-    if (connInfo.incomingCall) {
-      try { connInfo.incomingCall.close(); } catch(e) {}
-      delete connInfo.incomingCall;
-    }
-    if (connInfo.dataConn?.open) {
-      try { connInfo.dataConn.send({ type: 'stopWatching', peerId: myPeerId }); } catch(e) {}
-    }
+    try { if (connInfo.videoPub) connInfo.videoPub.setSubscribed(false); } catch(e) {}
+    try { if (connInfo.audioPub) connInfo.audioPub.setSubscribed(false); } catch(e) {}
   }
   const card = document.getElementById('stream-' + peerId);
   if (card) {
@@ -2418,10 +2036,11 @@ function stopWatchingStream(peerId, silent = false) {
     card.remove();
   }
   if (connInfo) {
-    updateOrAddUser(peerId, connInfo.name || 'Amigo', peerId.startsWith(ROOM_PREFIX), connInfo.avatarUrl);
+    updateOrAddUser(peerId, connInfo.name || 'Amigo', isRemotePeerHost(peerId), connInfo.avatarUrl, connInfo.status);
   }
   if (hadOpenCard && !silent) playScreenSound('close');
   updatePlaceholder();
+  renderAvailableStreams();
   if (!silent) {
     const label = connInfo?.name || 'participante';
     showToast(`👋 Você saiu da transmissão de ${label}. Pode entrar de novo quando quiser.`);
@@ -2431,8 +2050,8 @@ window.stopWatchingStream = stopWatchingStream;
 
 function watchRemoteStream(peerId) {
   const connInfo = activeConnections[peerId];
-  if (!connInfo || !connInfo.dataConn?.open) {
-    showToast('⚠️ Conexão P2P com este participante não está disponível no momento.', 'warn');
+  if (!connInfo || !lkRoom || !lkConnected) {
+    showToast('⚠️ Conexão LiveKit indisponível no momento.', 'warn');
     return;
   }
   if (document.getElementById('stream-' + peerId)) {
@@ -2442,11 +2061,17 @@ function watchRemoteStream(peerId) {
   }
   connInfo.watchingPaused = false;
   try {
-    connInfo.dataConn.send({ type: 'requestStream', peerId: myPeerId });
+    if (connInfo.videoPub) connInfo.videoPub.setSubscribed(true);
+    if (connInfo.audioPub) connInfo.audioPub.setSubscribed(true);
+    const stream = rebuildParticipantMediaStream(peerId);
+    if (stream) {
+      showRemoteStreamCard(peerId, connInfo.name || 'Amigo', stream);
+    }
     showToast(`📺 Entrando na transmissão de ${connInfo.name || 'Amigo'}...`);
   } catch (e) {
-    showToast('❌ Não foi possível solicitar a transmissão.', 'error');
+    showToast('❌ Não foi possível assistir à transmissão.', 'error');
   }
+  renderAvailableStreams();
 }
 window.watchRemoteStream = watchRemoteStream;
 
@@ -2459,7 +2084,7 @@ function renderAvailableStreams() {
   const keyParts = [];
   for (const id in activeConnections) {
     const c = activeConnections[id];
-    if (!c || !c.isStreamingRemote || !c.dataConn?.open) continue;
+    if (!c || !c.isStreamingRemote || !lkConnected) continue;
     if (document.getElementById('stream-' + id)) continue;
     available.push([id, c]);
     keyParts.push(id + ':' + (c.name || ''));
@@ -2619,7 +2244,7 @@ window.refreshSelfRoomIdentity = function () {
   if (_refreshingSelfIdentity) return;
   const localId = getLocalIdentity();
   myName = localId.name;
-  if (!peer || peer.destroyed || !myPeerId) return;
+  if (!lkRoom || !lkConnected || !myPeerId) return;
   _refreshingSelfIdentity = true;
   try {
     updateOrAddUser(myPeerId, myName + ' (Você)', isHost, localId.avatarUrl, localId.status);
@@ -2644,19 +2269,16 @@ window.refreshSelfRoomIdentity = function () {
     });
     if (nextKey !== _lastBroadcastIdentityKey) {
       _lastBroadcastIdentityKey = nextKey;
-      Object.values(activeConnections).forEach((c) => {
-        if (c && c.dataConn && c.dataConn.open) {
-          try {
-            c.dataConn.send({
-              type: 'peerUpdated',
-              peerId: myPeerId,
-              name: myName,
-              avatarUrl: localId.avatarUrl,
-              status: localId.status,
-              profile: localProfile
-            });
-          } catch (e) {}
-        }
+      try {
+        lkRoom.localParticipant.setMetadata(JSON.stringify(buildLocalParticipantMetadata(localId)));
+      } catch (e) {}
+      window.RoxyLiveKit.publishData(lkRoom, {
+        type: 'peerUpdated',
+        peerId: myPeerId,
+        name: myName,
+        avatarUrl: localId.avatarUrl,
+        status: localId.status,
+        profile: localProfile
       });
     }
   } finally {
@@ -2837,7 +2459,7 @@ document.getElementById('joinRoomBtn').addEventListener('click', () => {
   }
 
   // If already connected to this room, inform user
-  if (peer && !peer.destroyed && !peer.disconnected && currentRoomId === room) {
+  if (lkRoom && lkConnected && !lkReconnecting && currentRoomId === room) {
     showToast(`✅ Você já está conectado na sala ${room}!`, 'success');
     return;
   }
@@ -2858,7 +2480,7 @@ document.getElementById('startBtn').addEventListener('click', () => {
     return;
   }
 
-  if (!peer || peer.destroyed || currentRoomId !== getCleanRoom(room)) {
+  if (!lkRoom || !lkConnected || currentRoomId !== getCleanRoom(room)) {
     joinOrCreateRoom(room, true);
   } else {
     openSourcePicker();
@@ -3381,7 +3003,7 @@ document.getElementById('roomId').value = startupRoom;
 joinOrCreateRoom(startupRoom, false);
 
 // ─── Automated GitHub Auto-Updater System ──────────────────────────────────
-const CURRENT_VERSION = '1.3.1';
+const CURRENT_VERSION = '2.0.0';
 const GITHUB_REPO = 'mariocesarflore/Roxy-Room';
 
 function parseSemver(v) {
