@@ -1,4 +1,4 @@
-name: Build and Release Roxy Room
+name: Build and Release Roxy Room (Rust + LiveKit SFU)
 
 on:
   push:
@@ -16,70 +16,64 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Compile Roxy Room & Audio Helper
+      - name: Build Rust binaries (RoxyRoom.exe & RoxyAudioHelper.exe)
+        working-directory: rust
         run: |
-          New-Item -ItemType Directory -Force -Path bin
-          rc /fo bin\app.res src\app.rc
-          cl /EHsc /std:c++17 /utf-8 /O2 /Ob3 /Ot /Oi /Gy /Gw /GL /fp:fast /W1 `
-             src\main.cpp `
-             src\TrayIcon.cpp `
-             src\HotkeyManager.cpp `
-             src\AudioExclusionCapturer.cpp `
-             src\DXGICapturer.cpp `
-             src\WebStreamServer.cpp `
-             src\D3D11Renderer.cpp `
-             src\NativePlayerWindow.cpp `
-             src\DiscordManager.cpp `
-             bin\app.res `
-             /I src /I packages\webview2\include `
-             /Fe:bin\RoxyRoom.exe `
-             /D UNICODE /D _UNICODE /D NDEBUG `
-             /link `
-             packages\webview2\lib\WebView2LoaderStatic.lib `
-             mmdevapi.lib avrt.lib d3d11.lib dxgi.lib d3dcompiler.lib `
-             ws2_32.lib advapi32.lib crypt32.lib winhttp.lib user32.lib shell32.lib ole32.lib gdi32.lib `
-             shlwapi.lib version.lib dwmapi.lib `
-             /SUBSYSTEM:WINDOWS /ENTRY:WinMainCRTStartup /OPT:REF /OPT:ICF /LTCG /DYNAMICBASE /NXCOMPAT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p roxy-app -p roxy-audio-helper
+          New-Item -ItemType Directory -Force -Path ..\bin-rust\web | Out-Null
+          Copy-Item target\release\RoxyRoom.exe ..\bin-rust\RoxyRoom.exe -Force
+          Copy-Item target\release\RoxyAudioHelper.exe ..\bin-rust\RoxyAudioHelper.exe -Force
+          Copy-Item ..\web\* ..\bin-rust\web\ -Recurse -Force
 
-          cl /EHsc /std:c++17 /utf-8 /O2 /Ob3 /Ot /Oi /Gy /Gw /GL /fp:fast /W1 `
-             src\AudioHelperMain.cpp `
-             src\AudioExclusionCapturer.cpp `
-             src\WebStreamServer.cpp `
-             /I src `
-             /Fe:bin\RoxyAudioHelper.exe `
-             /D UNICODE /D _UNICODE /D NDEBUG `
-             /link `
-             mmdevapi.lib avrt.lib ws2_32.lib advapi32.lib crypt32.lib ole32.lib `
-             /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /LTCG /DYNAMICBASE /NXCOMPAT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Copy-Item packages\webview2\lib\WebView2Loader.dll bin\ -Force
-          Copy-Item -Recurse web bin\web -Force
-
-      - name: Build Installer and Update Package
+      - name: Build Update Zip & Native Installer
+        shell: pwsh
         run: |
-          python tools/package_release.py
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "bin-rust\RoxyRoom-Update.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+          try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "bin-rust\RoxyRoom.exe", "RoxyRoom.exe", 'Optimal') | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "bin-rust\RoxyAudioHelper.exe", "RoxyAudioHelper.exe", 'Optimal') | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "packages\webview2\lib\WebView2Loader.dll", "WebView2Loader.dll", 'Optimal') | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "src\app.ico", "app.ico", 'Optimal') | Out-Null
+            Get-ChildItem "web" -Recurse -File | Where-Object { $_.Name -ne "peerjs.min.js" } | ForEach-Object {
+              $rel = $_.FullName.Substring((Resolve-Path ".").Path.Length + 1).Replace('\', '/')
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, 'Optimal') | Out-Null
+            }
+          } finally { $zip.Dispose() }
 
-      - name: Build Vencord Plugin Package (RoxyVencord-Amigos.zip)
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File vencord-plugin\instalar-vencord.ps1 -SkipSelfInstall
+          $bytes = [System.IO.File]::ReadAllBytes($zipPath)
+          $sb = New-Object System.Text.StringBuilder ($bytes.Length * 5 + 256)
+          [void]$sb.AppendLine("#pragma once")
+          [void]$sb.AppendLine("#define PAYLOAD_ZIP_SIZE $($bytes.Length)")
+          [void]$sb.AppendLine("static const unsigned char PAYLOAD_ZIP_DATA[] = {")
+          for ($i = 0; $i -lt $bytes.Length; $i += 32) {
+            $end = [Math]::Min($i + 32, $bytes.Length)
+            [void]$sb.Append("    ")
+            for ($j = $i; $j -lt $end; $j++) { [void]$sb.AppendFormat("0x{0:X2},", $bytes[$j]) }
+            [void]$sb.AppendLine("")
+          }
+          [void]$sb.AppendLine("};")
+          [System.IO.File]::WriteAllText("src\payload_data.h", $sb.ToString())
 
-      - name: Create GitHub Release
+          rc /fo bin-rust\installer.res src\app.rc
+          cl /EHsc /std:c++17 /O2 /W1 src\installer.cpp bin-rust\installer.res /I src /Fe:"bin-rust\Roxy.Room.Setup.exe" /D UNICODE /D _UNICODE /link comctl32.lib shell32.lib shlwapi.lib ole32.lib advapi32.lib user32.lib gdi32.lib /SUBSYSTEM:WINDOWS /ENTRY:WinMainCRTStartup
+
+      - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            bin/Roxy Room Setup.exe
-            bin/RoxyRoom-Update.zip
+            bin-rust/Roxy.Room.Setup.exe
+            bin-rust/RoxyRoom-Update.zip
             version.json
-            vencord-plugin/RoxyVencord-Amigos.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
