@@ -1,7 +1,7 @@
 {
-  "version": "2.0.0",
+  "version": "2.0.1",
   "name": "Roxy Room",
-  "changelog": "Migração para backend em Rust e transmissão LiveKit Cloud (SFU) com menor uso de CPU/RAM e upload único. Mantém o design original, exclusão real de áudio do Discord via WASAPI Process Loopback, logo oficial no app, barra de compartilhamento oculta automaticamente e sincronização OAuth2 do Discord corrigida.",
+  "changelog": "Corrige sincronização do nome real do Discord entre participantes na sala (antes o nome inicial 'Usuário' do token JWT tinha prioridade sobre o nome atualizado nos metadados do LiveKit).",
   "downloadUrl": "https://github.com/mariocesarflore/Roxy-Room/releases/latest/download/RoxyRoom-Update.zip",
   "setupUrl": "https://github.com/mariocesarflore/Roxy-Room/releases/latest/download/Roxy.Room.Setup.exe"
 }

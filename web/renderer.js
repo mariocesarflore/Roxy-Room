@@ -266,7 +266,14 @@ function syncParticipantEntry(participant) {
   if (!activeConnections[pid]) activeConnections[pid] = {};
   const conn = activeConnections[pid];
 
-  conn.name = participant.name || meta.name || conn.name || 'Amigo';
+  const jwtName = (participant.name || '').trim();
+  const metaName = (meta.name || '').trim();
+  conn.name =
+    metaName ||
+    (jwtName && jwtName !== 'Usuário' ? jwtName : '') ||
+    conn.name ||
+    jwtName ||
+    'Amigo';
   conn.status = sanitizePeerStatus(meta.status || conn.status);
   conn.isHost = !!meta.isHost || meta.role === 'host' || !!conn.isHost;
   const safeAvatar = sanitizeDiscordAvatar(meta.avatarUrl);
@@ -603,7 +610,12 @@ function handleDataMessage(fromPeerId, data) {
         const peerAvatar = sanitizeDiscordAvatar(data.avatarUrl);
         const peerStatus = sanitizePeerStatus(data.status || activeConnections[fromPeerId]?.status);
         if (!activeConnections[fromPeerId]) activeConnections[fromPeerId] = {};
-        activeConnections[fromPeerId].name = data.name || activeConnections[fromPeerId].name || 'Amigo';
+        const incomingName = (data.name || '').trim();
+        if (incomingName && (incomingName !== 'Usuário' || !activeConnections[fromPeerId].name)) {
+          activeConnections[fromPeerId].name = incomingName;
+        } else if (!activeConnections[fromPeerId].name) {
+          activeConnections[fromPeerId].name = 'Amigo';
+        }
         activeConnections[fromPeerId].status = peerStatus;
         if (peerAvatar) activeConnections[fromPeerId].avatarUrl = peerAvatar;
         if (data.profile) storeRemotePeerProfile(fromPeerId, data.profile);
@@ -2270,6 +2282,11 @@ window.refreshSelfRoomIdentity = function () {
     if (nextKey !== _lastBroadcastIdentityKey) {
       _lastBroadcastIdentityKey = nextKey;
       try {
+        if (typeof lkRoom.localParticipant.setName === 'function' && myName) {
+          lkRoom.localParticipant.setName(myName);
+        }
+      } catch (e) {}
+      try {
         lkRoom.localParticipant.setMetadata(JSON.stringify(buildLocalParticipantMetadata(localId)));
       } catch (e) {}
       window.RoxyLiveKit.publishData(lkRoom, {
@@ -3003,7 +3020,7 @@ document.getElementById('roomId').value = startupRoom;
 joinOrCreateRoom(startupRoom, false);
 
 // ─── Automated GitHub Auto-Updater System ──────────────────────────────────
-const CURRENT_VERSION = '2.0.0';
+const CURRENT_VERSION = '2.0.1';
 const GITHUB_REPO = 'mariocesarflore/Roxy-Room';
 
 function parseSemver(v) {
