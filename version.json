@@ -1,7 +1,7 @@
 {
-  "version": "1.3.1",
+  "version": "2.0.0",
   "name": "Roxy Room",
-  "changelog": "Correção visual no palco da call (ocultação de barras nativas inferiores do Discord) e auto-cura de sinalização P2P para sincronização imediata de transmissões entre amigos.",
+  "changelog": "Migração para backend em Rust e transmissão LiveKit Cloud (SFU) com menor uso de CPU/RAM e upload único. Mantém o design original, exclusão real de áudio do Discord via WASAPI Process Loopback, logo oficial no app, barra de compartilhamento oculta automaticamente e sincronização OAuth2 do Discord corrigida.",
   "downloadUrl": "https://github.com/mariocesarflore/Roxy-Room/releases/latest/download/RoxyRoom-Update.zip",
   "setupUrl": "https://github.com/mariocesarflore/Roxy-Room/releases/latest/download/Roxy.Room.Setup.exe"
 }
